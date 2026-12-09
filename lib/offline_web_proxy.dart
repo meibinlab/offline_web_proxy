@@ -162,6 +162,21 @@ typedef _CacheOwnerSnapshot = ({
   bool signInInProgress,
 });
 
+/// 応答キャッシュを開いている間に届き、開き終わってから保存する応答。
+///
+/// * `data` 保存する記録（`_cacheResponseBytes` で組み立てたもの）。
+/// * `sizeBytes` 本文の大きさ（バイト）。
+/// * `eventUrl` 保存を見送ったときのイベントに載せる URL。
+/// * `cacheOwner` 利用者ごとの応答の場合は、上流へ送る前の持ち主の控え。
+///   保存する前に、持ち主が変わっていないか確かめ直します。利用者ごとで
+///   ない応答は `null`。
+typedef _PendingCacheWrite = ({
+  Map<String, Object> data,
+  int sizeBytes,
+  String eventUrl,
+  _CacheOwnerSnapshot? cacheOwner,
+});
+
 /// 上流への同時接続数の空き待ちが締め切りを超えたことを表す例外。
 ///
 /// 上流サーバの障害ではなく proxy 側の混雑が原因のため、
@@ -962,6 +977,27 @@ class OfflineWebProxy {
   /// ばかりの記録を上限の処理が消したりするため、1 つずつ実行します。
   final AsyncLock _cacheWriteLock = AsyncLock();
 
+  /// 応答キャッシュを開いている間に届き、開き終わってから保存する応答。
+  ///
+  /// キーはキャッシュキーです。同じキーの応答が続けて届いた場合は、新しい方
+  /// だけを残します。開き終わると [_flushPendingCacheWrites] が保存します。
+  /// `stop()`・起動の失敗・開けなかった場合は捨てます。`clearCache()` などの
+  /// キャッシュの API は、捨てずに保存し終わるのを待ってから実行します。
+  final Map<String, _PendingCacheWrite> _pendingCacheWrites = {};
+
+  /// [_pendingCacheWrites] の本文の大きさの合計（バイト）。
+  int _pendingCacheWriteBytes = 0;
+
+  /// 保存を待つ応答を、開き終わってから保存する処理。無い場合は `null`。
+  Future<void>? _pendingCacheFlush;
+
+  /// [_pendingCacheWrites] に置ける本文の大きさの合計の上限（バイト）。
+  ///
+  /// 開き終わるまで本文をメモリに置くため、溜まりすぎないよう上限を設けます。
+  /// 超える応答は保存しません（[ProxyEventType.cacheSkipped]、
+  /// `reason: cacheOpening`）。
+  static const int _maxPendingCacheWriteBytes = 16 * 1024 * 1024;
+
   /// キューデータの永続化ボックス。
   Box? _queueBox;
 
@@ -1476,6 +1512,14 @@ class OfflineWebProxy {
     if (opening != null) {
       await opening;
     }
+    // 開き終わってから保存を待つ応答を保存する処理は、停止中か起動の失敗の
+    // ため書き込まずに終わる。書き込みの途中なら終わるのを待ってから閉じる
+    final flush = _pendingCacheFlush;
+    if (flush != null) {
+      await flush;
+    }
+    _discardPendingCacheWrites();
+    _pendingCacheFlush = null;
     try {
       if (closeShared) {
         await _cacheStore?.close();
@@ -1498,36 +1542,53 @@ class OfflineWebProxy {
   /// Returns: 開いた応答キャッシュ。起動していない場合、開けなかった場合、
   ///   上限までに開き終わらなかった場合は `null`。
   Future<ResponseCacheStore?> _waitForCacheStore({Duration? timeout}) async {
-    final opening = _cacheOpening;
-    if (opening != null && !_cacheOpeningDone) {
-      if (timeout == null) {
-        await opening;
-      } else {
-        await opening.timeout(timeout, onTimeout: () {});
-      }
+    // 開き終わって預けた応答も無い通常時は、待つ処理を作らない
+    if (_cacheOpening == null ||
+        (_cacheOpeningDone && _pendingCacheFlush == null)) {
+      final store = _cacheStore;
+      return store != null && store.isOpen ? store : null;
+    }
+    final waiting = _waitForCacheOpeningAndPendingWrites();
+    if (timeout == null) {
+      await waiting;
+    } else {
+      await waiting.timeout(timeout, onTimeout: () {});
     }
     final store = _cacheStore;
     return store != null && store.isOpen ? store : null;
   }
 
-  /// 応答キャッシュを開き終わると完了する `Future` です。
+  /// 応答キャッシュを開き終わり、開いている間に届いた応答を保存し終わるまで
+  /// 待ちます（[_flushPendingCacheWrites]）。
+  ///
+  /// 開いていない場合や、開き終わって保存を待つ応答が無い場合は、待たずに
+  /// 完了します。例外は送出しません。
+  Future<void> _waitForCacheOpeningAndPendingWrites() async {
+    final opening = _cacheOpening;
+    if (opening != null && !_cacheOpeningDone) {
+      await opening;
+    }
+    // 開いている間に預けた応答は、開き終わった時点で保存の処理に渡っている
+    final flush = _pendingCacheFlush;
+    if (flush != null) {
+      await flush;
+    }
+  }
+
+  /// 応答キャッシュを開き終わり、開いている間に届いた応答を保存し終わると
+  /// 完了する `Future` です。
   ///
   /// `start()` は応答キャッシュを開き終わるのを待たずに返ります。開き終わる
-  /// までは、オンラインの GET の応答を保存せず
-  /// （[ProxyEventType.cacheSkipped]、`reason: cacheOpening`）、キャッシュから
-  /// 返す要求は [ProxyConfig.requestTimeout] を上限に開き終わるのを待ちます。
+  /// までは、オンラインの GET の応答をすぐに返し、保存は開き終わってから
+  /// 裏で行います。キャッシュから返す要求は [ProxyConfig.requestTimeout] を
+  /// 上限に開き終わるのを待ちます。
   /// 起動直後にオフラインで画面を表示する前に、待っておきたい場合に使います。
   ///
   /// 起動していない場合はすぐに完了します。`start()` の完了を待ってから
   /// 参照してください（完了前に参照すると、すぐに完了することがあります）。
   /// 開けなかった場合も、例外を送出せずに完了します
   /// （[ProxyEventType.errorOccurred]、`phase: cacheOpen` で知らせます）。
-  Future<void> get cacheReady {
-    final opening = _cacheOpening;
-    return opening == null || _cacheOpeningDone
-        ? Future<void>.value()
-        : opening;
-  }
+  Future<void> get cacheReady => _waitForCacheOpeningAndPendingWrites();
 
   /// プロキシサーバを停止します。
   ///
@@ -3238,7 +3299,8 @@ class OfflineWebProxy {
   /// 全キャッシュを即座に削除します。
   ///
   /// 起動の後に応答キャッシュを開いている間は、開き終わるのを待ってから
-  /// 削除します（[cacheReady]）。[ProxyConfig.encryptResponseCache] が
+  /// 削除します（[cacheReady]）。開いている間に届いた応答の保存も、
+  /// 終わるのを待ってから削除します。[ProxyConfig.encryptResponseCache] が
   /// `false` の場合は、削除の後に Box を圧縮します（フラッシュ上の物理的な
   /// 消去は保証しません）。
   ///
@@ -3320,6 +3382,7 @@ class OfflineWebProxy {
   /// 特定URLのキャッシュを削除します。
   ///
   /// 応答キャッシュを開いている間は、開き終わるのを待ちます（[cacheReady]）。
+  /// 開いている間に届いた応答の保存も、終わるのを待ってから削除します。
   /// [ProxyConfig.encryptResponseCache] が `false` の場合は、削除の後に Box を
   /// 圧縮します。
   ///
@@ -3485,7 +3548,8 @@ class OfflineWebProxy {
       );
     }
 
-    // 開いている間は保存しないため、開き終わってから取得を始める
+    // 取得した応答を保存し終えてから返すため、開き終わってから取得を始める
+    // （開いている間の応答は預けるだけで、完了の時点で保存されていない）
     await _waitForCacheStore();
     final startTime = DateTime.now();
     final entries = <WarmupEntry>[];
@@ -10987,6 +11051,9 @@ window.__offline_web_proxy_web_storage_bridge = {
   /// 本文だけで [ProxyConfig.cacheMaxSize] を超える応答は保存しません。
   /// 保存した後に合計が上限を超えた場合は、[_evictCacheOverLimit] で
   /// 保存した日時の古いものから削除します。
+  ///
+  /// 応答キャッシュを開いている間は、応答を遅らせないよう待たずに返り、
+  /// 開き終わってから裏で保存します（[_deferCacheWrite]）。
   Future<void> _cacheResponseBytes(
     String cacheKey,
     int statusCode,
@@ -11030,14 +11097,6 @@ window.__offline_web_proxy_web_storage_bridge = {
       ownerTag = cacheOwner.owner ?? _noOwnerCacheTag;
     }
 
-    if (_cacheOpening != null && !_cacheOpeningDone) {
-      // 開き終わるのを待つと応答が遅れるため、開いている間は保存しない
-      _emitEvent(ProxyEventType.cacheSkipped, eventUrl, {
-        'reason': 'cacheOpening',
-      });
-      return;
-    }
-
     final maxSize = _config?.cacheMaxSize ?? 0;
     if (maxSize > 0 && bodyBytes.length > maxSize) {
       // 保存しても上限の処理ですぐ消え、他の記録まで追い出すため保存しない
@@ -11072,24 +11131,192 @@ window.__offline_web_proxy_web_storage_bridge = {
       if (ownerTag != null) cacheOwnerTagField: ownerTag,
     };
 
-    await _cacheWriteLock.synchronized(() async {
-      // 閉じた Box への書き込みは従来どおり失敗させ、呼び出し側でイベントにする
-      final store = _cacheStore;
-      if (store == null) {
-        return;
-      }
+    if (_cacheOpening != null && !_cacheOpeningDone) {
+      // 開き終わるのを待つと応答が遅れるため、開き終わってから裏で保存する
+      _deferCacheWrite(
+        cacheKey,
+        data,
+        sizeBytes: bodyBytes.length,
+        eventUrl: eventUrl,
+        cacheOwner: ownerTag != null ? cacheOwner : null,
+      );
+      return;
+    }
 
-      final previous = store.isOpen ? store.metadata(cacheKey) : null;
-      await store.put(cacheKey, data);
-      final knownTotal = _cacheTotalBytes;
-      if (knownTotal != null) {
-        final previousSize =
-            previous != null ? (previous['sizeBytes'] as int? ?? 0) : 0;
-        _cacheTotalBytes = knownTotal - previousSize + bodyBytes.length;
-      }
+    // 保存を待つ同じキーの応答はこの応答より古いため、後から上書きしないよう外す
+    _removePendingCacheWrite(cacheKey);
+    await _cacheWriteLock.synchronized(
+      () => _writeCacheRecord(cacheKey, data, sizeBytes: bodyBytes.length),
+    );
+  }
 
-      await _evictCacheOverLimit(protectedKey: cacheKey);
-    });
+  /// 組み立てた記録を応答キャッシュへ書き込み、上限を超えた分を削除します。
+  ///
+  /// [_cacheWriteLock] の中で呼びます。応答キャッシュが無い場合は何も
+  /// しません。閉じた Box への書き込みは失敗させ、呼び出し側でイベントに
+  /// します。
+  ///
+  /// [cacheKey] キャッシュキー。
+  /// [data] 保存する記録。
+  /// [sizeBytes] 本文の大きさ（バイト）。
+  Future<void> _writeCacheRecord(
+    String cacheKey,
+    Map<String, Object> data, {
+    required int sizeBytes,
+  }) async {
+    final store = _cacheStore;
+    if (store == null) {
+      return;
+    }
+
+    final previous = store.isOpen ? store.metadata(cacheKey) : null;
+    await store.put(cacheKey, data);
+    final knownTotal = _cacheTotalBytes;
+    if (knownTotal != null) {
+      final previousSize =
+          previous != null ? (previous['sizeBytes'] as int? ?? 0) : 0;
+      _cacheTotalBytes = knownTotal - previousSize + sizeBytes;
+    }
+
+    await _evictCacheOverLimit(protectedKey: cacheKey);
+  }
+
+  /// 応答キャッシュを開いている間に届いた応答を、開き終わってから保存する
+  /// よう預けます。
+  ///
+  /// 同じキーの応答を預けていれば、新しい方に置き換えます。預けた本文の
+  /// 合計が [_maxPendingCacheWriteBytes] を超える場合は預けず、
+  /// [ProxyEventType.cacheSkipped]（`reason: cacheOpening`）を発行します。
+  ///
+  /// [cacheKey] キャッシュキー。
+  /// [data] 保存する記録。
+  /// [sizeBytes] 本文の大きさ（バイト）。
+  /// [eventUrl] 保存を見送ったときのイベントに載せる URL。
+  /// [cacheOwner] 利用者ごとの応答の場合は、上流へ送る前の持ち主の控え。
+  ///   利用者ごとでない応答は `null`。
+  void _deferCacheWrite(
+    String cacheKey,
+    Map<String, Object> data, {
+    required int sizeBytes,
+    required String eventUrl,
+    required _CacheOwnerSnapshot? cacheOwner,
+  }) {
+    final opening = _cacheOpening;
+    if (opening == null) {
+      // 呼び出し側で確かめているため通らないが、預けた後に保存する処理が
+      // 無いまま残さないよう防ぐ
+      return;
+    }
+    // 同じキーの古い応答は、新しい応答が上限を超えて預けられない場合も
+    // 保存しない（古い内容を新しい内容の代わりに残さない）
+    _removePendingCacheWrite(cacheKey);
+    if (_pendingCacheWriteBytes + sizeBytes > _maxPendingCacheWriteBytes) {
+      // 本文をメモリに溜めすぎないよう、上限を超える分は保存しない
+      _emitEvent(ProxyEventType.cacheSkipped, eventUrl, {
+        'reason': 'cacheOpening',
+      });
+      return;
+    }
+    _pendingCacheWrites[cacheKey] = (
+      data: data,
+      sizeBytes: sizeBytes,
+      eventUrl: eventUrl,
+      cacheOwner: cacheOwner,
+    );
+    _pendingCacheWriteBytes += sizeBytes;
+    _pendingCacheFlush ??=
+        _flushPendingCacheWrites(_cacheOpeningGeneration, opening);
+  }
+
+  /// 保存を待つ応答のうち、[cacheKey] のものを外します。
+  ///
+  /// [cacheKey] キャッシュキー。
+  void _removePendingCacheWrite(String cacheKey) {
+    final removed = _pendingCacheWrites.remove(cacheKey);
+    if (removed != null) {
+      _pendingCacheWriteBytes -= removed.sizeBytes;
+    }
+  }
+
+  /// 保存を待つ応答を、知らせずにすべて捨てます。
+  void _discardPendingCacheWrites() {
+    _pendingCacheWrites.clear();
+    _pendingCacheWriteBytes = 0;
+  }
+
+  /// 応答キャッシュを開き終わるのを待ち、保存を待つ応答を保存します。
+  ///
+  /// 1 件ずつ [_cacheWriteLock] を取って保存します。開き終わった後に届いた
+  /// 応答の保存が、預けた応答をすべて保存し終わるまで待たされないように
+  /// するためです。開き終わった後に同じキーの応答を保存する場合は、先に
+  /// 預けた応答を外すため（[_cacheResponseBytes]）、古い応答で上書きしません。
+  ///
+  /// キャッシュの API と [cacheReady] は、この処理が終わるのを待ちます
+  /// （[_waitForCacheOpeningAndPendingWrites]）。そのため `clearCache()` と
+  /// `clearCacheForUrl()` が消した後に、預けた応答を書き戻すことはありません。
+  /// 起動し直した場合、停止を始めた場合、開けなかった場合は、知らせずに
+  /// 捨てます。利用者ごとの応答で、預けた後にログインが始まったか持ち主が
+  /// 変わった場合は保存せず、[ProxyEventType.cacheSkipped]
+  /// （`reason: ownerChanged`）を発行します。例外は送出しません。
+  ///
+  /// [generation] 預けたときの [_cacheOpeningGeneration]。
+  /// [opening] 預けたときの応答キャッシュを開く処理。
+  Future<void> _flushPendingCacheWrites(
+    int generation,
+    Future<void> opening,
+  ) async {
+    try {
+      await opening;
+      await _storageTestHooks?.beforePendingCacheWritesStored?.call();
+      while (true) {
+        final stored = await _cacheWriteLock.synchronized(() async {
+          // 停止や起動し直しで捨てた後に、次の起動の応答へ手を付けない
+          if (generation != _cacheOpeningGeneration ||
+              _pendingCacheWrites.isEmpty) {
+            return false;
+          }
+          final store = _cacheStore;
+          if (_shouldStopCacheOpening || store == null || !store.isOpen) {
+            // 閉じ始めた Box や開けなかった場合は、書き込まずに捨てる
+            _discardPendingCacheWrites();
+            return false;
+          }
+          final cacheKey = _pendingCacheWrites.keys.first;
+          final write = _pendingCacheWrites[cacheKey]!;
+          _removePendingCacheWrite(cacheKey);
+          final cacheOwner = write.cacheOwner;
+          if (cacheOwner != null && _hasCacheOwnerChangedSince(cacheOwner)) {
+            // 待っている間に、送った Cookie と持ち主が別の利用者になり得た
+            _emitEvent(ProxyEventType.cacheSkipped, write.eventUrl, {
+              'reason': 'ownerChanged',
+            });
+            return true;
+          }
+          try {
+            await _writeCacheRecord(
+              cacheKey,
+              write.data,
+              sizeBytes: write.sizeBytes,
+            );
+          } catch (e) {
+            // 例外の文言には URL が含まれ得るため、型名と区分だけを載せる
+            _emitEvent(ProxyEventType.errorOccurred, write.eventUrl, {
+              'phase': 'cacheResponse',
+              'error': e.runtimeType.toString(),
+              'reason': storageFailureEventReason,
+            });
+          }
+          return true;
+        });
+        if (!stored) {
+          return;
+        }
+      }
+    } finally {
+      if (generation == _cacheOpeningGeneration) {
+        _pendingCacheFlush = null;
+      }
+    }
   }
 
   /// 応答キャッシュの本文の大きさの合計を返します。
