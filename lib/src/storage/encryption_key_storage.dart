@@ -103,6 +103,13 @@ class ProxyStorageTestHooks {
   /// 完了を遅らせると、応答キャッシュを開いている途中の状態を再現できます。
   final Future<void> Function()? beforeCacheOpened;
 
+  /// 応答キャッシュを開き終わった後、開いている間に預けた応答を保存し
+  /// 始める直前に呼ぶ処理です。
+  ///
+  /// 完了を遅らせると、預けた応答を保存する前に新しい応答が届いた状態や、
+  /// 停止を始めた状態を再現できます。
+  final Future<void> Function()? beforePendingCacheWritesStored;
+
   /// キューから送る要求のヘッダを付け終え、本文を送る直前に呼ぶ処理です。
   ///
   /// 完了を遅らせると、送信の途中でログインが始まった状態を再現できます。
@@ -161,6 +168,8 @@ class ProxyStorageTestHooks {
   /// [beforeCacheEntryMoved] は応答キャッシュの記録を 1 件移す直前に
   /// 呼ぶ処理です。
   /// [beforeCacheOpened] は応答キャッシュを開き始める直前に呼ぶ処理です。
+  /// [beforePendingCacheWritesStored] は開いている間に預けた応答を保存し
+  /// 始める直前に呼ぶ処理です。
   /// [beforeQueuedRequestSent] はキューから送る要求の本文を送る直前に
   /// 呼ぶ処理です。
   /// [beforeQueuedResponseCookiesStored] はキューから送った要求の応答の
@@ -184,6 +193,7 @@ class ProxyStorageTestHooks {
     this.beforeLegacyBoxCleared,
     this.beforeCacheEntryMoved,
     this.beforeCacheOpened,
+    this.beforePendingCacheWritesStored,
     this.beforeQueuedRequestSent,
     this.beforeQueuedResponseCookiesStored,
     this.beforeQueueEntrySaved,

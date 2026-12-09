@@ -8,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import 'package:offline_web_proxy/offline_web_proxy.dart';
+import 'package:offline_web_proxy/src/storage/encryption_key_storage.dart';
 
 import 'support/access_token_http.dart';
 
@@ -716,6 +717,76 @@ void main() {
         // WebView へは応答を返すこと
         expect(response.statusCode, equals(HttpStatus.ok));
         expect(response.body, equals('page:session=alice'));
+        expect((await proxy.getCacheStats()).totalEntries, equals(0));
+        expect(
+            reasonsOf(ProxyEventType.cacheSkipped), equals(['ownerChanged']));
+      });
+    });
+
+    /// alice でログインした後に、応答キャッシュを開く直前で止めた proxy で
+    /// 起動し直す。
+    ///
+    /// [gate] 完了するまで、開き始めるのを止める。
+    ///
+    /// Returns: proxy のポート番号。
+    Future<int> restartWithBlockedOpening(Completer<void> gate) async {
+      final firstPort = await startProxy();
+      await signIn(firstPort, 'alice');
+      await proxy.stop();
+      await subscription?.cancel();
+
+      // 途中で失敗しても、後片付けの stop() が開く処理を待ち続けないようにする
+      addTearDown(() {
+        if (!gate.isCompleted) {
+          gate.complete();
+        }
+      });
+      proxy = trackAccessToken(OfflineWebProxy.withStorageTestHooks(
+        ProxyStorageTestHooks(beforeCacheOpened: () => gate.future),
+      ));
+      events.clear();
+      subscription = proxy.events.listen(events.add);
+      return proxy.start(
+        config: ProxyConfig(
+          origin: upstream.origin,
+          upstreamFailureThreshold: 100,
+          authResumePaths: const [_loginPath],
+          queueOwnerResolver: _resolveAccount,
+        ),
+      );
+    }
+
+    /// 開いている間の応答は、開き終わってから取得前の持ち主で保存すること
+    test('stores a deferred response with the owner of the fetch', () async {
+      await withRealHttpClient(() async {
+        final gate = Completer<void>();
+        final port = await restartWithBlockedOpening(gate);
+
+        final response = await getPage(port);
+        expect(response.body, equals('page:session=alice'));
+        gate.complete();
+        await proxy.cacheReady;
+
+        await _emitConnectivity(['none']);
+        final offline = await getPage(port);
+        expect(offline.offlineSource, equals('cache'));
+        expect(offline.body, equals('page:session=alice'));
+        expect(reasonsOf(ProxyEventType.cacheSkipped), isEmpty);
+      });
+    });
+
+    /// 保存を待っている間に持ち主が変わった応答は、保存しないこと
+    test('does not store a deferred response when the owner changes', () async {
+      await withRealHttpClient(() async {
+        final gate = Completer<void>();
+        final port = await restartWithBlockedOpening(gate);
+
+        final response = await getPage(port);
+        expect(response.body, equals('page:session=alice'));
+        await proxy.restoreCookies(_session('bob'), queueOwnerId: 'bob');
+        gate.complete();
+        await proxy.cacheReady;
+
         expect((await proxy.getCacheStats()).totalEntries, equals(0));
         expect(
             reasonsOf(ProxyEventType.cacheSkipped), equals(['ownerChanged']));

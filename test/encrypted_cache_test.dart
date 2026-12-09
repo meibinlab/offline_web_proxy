@@ -36,16 +36,22 @@ const String _legacyEncryptedBoxName = 'proxy_cache_secure';
 const String _marker = 'EMPLOYEE-NAME-YAMADA-TARO';
 
 /// 目印を含む JSON を、保存してよい応答として返す上流サーバのモック。
+///
+/// クエリの `pad` を指定した場合は、その長さの詰め物を本文に加える。
+/// 本文には受け付けた順の番号（`seq`）を入れ、どの応答かを見分けられるようにする。
 class _MockUpstream {
   _MockUpstream(this._server) {
     _server.listen((HttpRequest request) async {
       try {
         await request.drain<void>();
+        final pad = int.tryParse(request.uri.queryParameters['pad'] ?? '') ?? 0;
+        final seq = ++_sequence;
         request.response
           ..statusCode = HttpStatus.ok
           ..headers.contentType = ContentType.json
           ..headers.set('cache-control', 'max-age=3600')
-          ..write('{"name":"$_marker","path":"${request.uri.path}"}');
+          ..write('{"name":"$_marker","path":"${request.uri.path}",'
+              '"seq":$seq,"pad":"${'x' * pad}"}');
         await request.response.close();
       } catch (_) {
         // 既に切断されている場合は無視する
@@ -54,6 +60,9 @@ class _MockUpstream {
   }
 
   final HttpServer _server;
+
+  /// 受け付けた要求の数。
+  int _sequence = 0;
 
   /// 上流サーバの origin。
   String get origin => 'http://127.0.0.1:${_server.port}';
@@ -744,8 +753,8 @@ void main() {
       ));
     }
 
-    /// 移行が終わるのを待たずに start() が返り、開いている間は保存せず、
-    /// キャッシュから返す要求と API は開き終わるのを待つこと
+    /// 移行が終わるのを待たずに start() が返り、開いている間の応答は開き
+    /// 終わってから保存し、キャッシュから返す要求と API は開き終わるのを待つこと
     test('returns from start before the cache is open', () async {
       await withRealHttpClient(() async {
         final gate = Completer<void>();
@@ -765,11 +774,11 @@ void main() {
         final stats =
             proxy.getCacheStats().whenComplete(() => statsDone = true);
 
-        // 開いている間のオンラインの GET は、上流から返して保存しない
+        // 開いている間のオンラインの GET は、開き終わるのを待たずに返す
         final online = await _get(Uri.parse('http://127.0.0.1:$port/api/c'));
         expect(online.statusCode, equals(HttpStatus.ok));
         await Future<void>.delayed(const Duration(milliseconds: 50));
-        expect(skipped.single.data['reason'], equals('cacheOpening'));
+        expect(skipped, isEmpty);
         expect(ready, isFalse);
         expect(statsDone, isFalse);
 
@@ -785,8 +794,261 @@ void main() {
         expect(served.offlineSource, equals('cache'));
         await proxy.cacheReady;
         expect(ready, isTrue);
-        // 開いている間に取得した /api/c は保存していないこと
-        expect((await stats).totalEntries, equals(2));
+        // 開いている間に取得した /api/c も、開き終わってから保存すること。
+        // 開いている間に呼んだ API も、その保存を待ってから数えること
+        expect((await stats).totalEntries, equals(3));
+        expect(await servedFromCache(port, '/api/c'), isTrue);
+        expect(skipped, isEmpty);
+        await subscription.cancel();
+      });
+    });
+
+    /// 応答キャッシュを開く直前で止めた proxy を起動する。
+    ///
+    /// [gate] 完了するまで、開き始めるのを止める。
+    /// [storeGate] 指定した場合は、完了するまで、開き終わった後に預けた
+    ///   応答を保存し始めるのを止める。
+    /// [storeReached] 指定した場合は、預けた応答を保存し始める直前に完了する。
+    ///
+    /// Returns: proxy のポート。
+    Future<int> startWithBlockedOpening(
+      Completer<void> gate, {
+      Completer<void>? storeGate,
+      Completer<void>? storeReached,
+    }) async {
+      upstream ??= _MockUpstream(
+        await HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+      );
+      // 途中で失敗しても、後片付けの stop() が開く処理を待ち続けないようにする
+      addTearDown(() {
+        for (final completer in [gate, storeGate]) {
+          if (completer != null && !completer.isCompleted) {
+            completer.complete();
+          }
+        }
+      });
+      proxy = trackAccessToken(OfflineWebProxy.withStorageTestHooks(
+        ProxyStorageTestHooks(
+          beforeCacheOpened: () => gate.future,
+          beforePendingCacheWritesStored: () async {
+            if (storeReached != null && !storeReached.isCompleted) {
+              storeReached.complete();
+            }
+            await storeGate?.future;
+          },
+        ),
+      ));
+      return proxy.start(
+        config: ProxyConfig(origin: upstream!.origin, cacheMaxSize: 0),
+      );
+    }
+
+    /// 開き終わった後に届いた同じ URL の新しい応答を、預けた古い応答で
+    /// 上書きしないこと
+    test('does not overwrite a newer response with a deferred one', () async {
+      await withRealHttpClient(() async {
+        final gate = Completer<void>();
+        final storeGate = Completer<void>();
+        final storeReached = Completer<void>();
+        final port = await startWithBlockedOpening(
+          gate,
+          storeGate: storeGate,
+          storeReached: storeReached,
+        );
+        final older = await _get(Uri.parse('http://127.0.0.1:$port/api/c'));
+
+        gate.complete();
+        await storeReached.future;
+        // 開き終わった後、預けた応答を保存する前に、同じ URL を取り直す
+        final newer = await _get(Uri.parse('http://127.0.0.1:$port/api/c'));
+        expect(newer.body, isNot(equals(older.body)));
+        storeGate.complete();
+        await proxy.cacheReady;
+
+        await _emitConnectivity(['none']);
+        final offline = await _get(Uri.parse('http://127.0.0.1:$port/api/c'));
+        await _emitConnectivity(['wifi']);
+        expect(offline.offlineSource, equals('cache'));
+        expect(offline.body, equals(newer.body));
+      });
+    });
+
+    /// 開き終わった後、預けた応答を保存する前に停止した場合は、保存せずに
+    /// 閉じること
+    test('drops the deferred responses when stopped before storing them',
+        () async {
+      await withRealHttpClient(() async {
+        final gate = Completer<void>();
+        final storeGate = Completer<void>();
+        final storeReached = Completer<void>();
+        final port = await startWithBlockedOpening(
+          gate,
+          storeGate: storeGate,
+          storeReached: storeReached,
+        );
+        await _get(Uri.parse('http://127.0.0.1:$port/api/c'));
+        final errors = <ProxyEvent>[];
+        final subscription = proxy.events
+            .where((event) => event.type == ProxyEventType.errorOccurred)
+            .listen(errors.add);
+
+        gate.complete();
+        await storeReached.future;
+        expect(Hive.isBoxOpen(_encryptedPair.index), isTrue);
+        var stopped = false;
+        final stopping = proxy.stop().whenComplete(() => stopped = true);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        // 保存の処理が終わるまで Box を閉じないこと
+        expect(stopped, isFalse);
+        storeGate.complete();
+        await stopping;
+        await subscription.cancel();
+
+        expect(errors, isEmpty);
+        expect(Hive.isBoxOpen(_encryptedPair.index), isFalse);
+        await restartProxy();
+        await startProxy();
+        expect((await proxy.getCacheStats()).totalEntries, equals(0));
+      });
+    });
+
+    /// 開けなかった場合は、預けた応答を知らせずに捨てること
+    test('drops the deferred responses when the cache cannot be opened',
+        () async {
+      await withRealHttpClient(() async {
+        final gate = Completer<void>();
+        // Box のファイル名と同じディレクトリを置き、開くときに失敗させる
+        Directory(
+          '$hiveTestDirectory${Platform.pathSeparator}'
+          '${_encryptedPair.index}.hive',
+        ).createSync();
+        final skipped = <ProxyEvent>[];
+        // Hive は開けなかった例外を、捕まえた後も未捕捉のエラーとして報告する
+        await runZonedGuarded(() async {
+          final port = await startWithBlockedOpening(gate);
+          final subscription = proxy.events
+              .where((event) => event.type == ProxyEventType.cacheSkipped)
+              .listen(skipped.add);
+          final online = await _get(Uri.parse('http://127.0.0.1:$port/api/c'));
+          expect(online.statusCode, equals(HttpStatus.ok));
+          gate.complete();
+          await proxy.cacheReady;
+          await subscription.cancel();
+        }, (error, stackTrace) {
+          if (error is! FileSystemException) {
+            throw error;
+          }
+        });
+
+        expect(proxy.isRunning, isTrue);
+        expect(skipped, isEmpty);
+        expect((await proxy.getCacheStats()).totalEntries, equals(0));
+      });
+    });
+
+    /// 開いている間の応答は待たずに返し、開き終わってから保存すること
+    test('stores a response fetched while the cache is opening', () async {
+      await withRealHttpClient(() async {
+        final gate = Completer<void>();
+        final port = await startWithBlockedOpening(gate);
+        final skipped = <ProxyEvent>[];
+        final subscription = proxy.events
+            .where((event) => event.type == ProxyEventType.cacheSkipped)
+            .listen(skipped.add);
+
+        final online = await _get(Uri.parse('http://127.0.0.1:$port/api/c'));
+        expect(online.statusCode, equals(HttpStatus.ok));
+        expect(online.body, contains(_marker));
+
+        gate.complete();
+        await proxy.cacheReady;
+        expect((await proxy.getCacheStats()).totalEntries, equals(1));
+        expect(await servedFromCache(port, '/api/c'), isTrue);
+        expect(skipped, isEmpty);
+        await subscription.cancel();
+      });
+    });
+
+    /// 開いている間に呼んだ clearCache() は、預けた応答を保存した後に消すこと
+    test('does not write back a response after clearCache()', () async {
+      await withRealHttpClient(() async {
+        final gate = Completer<void>();
+        final port = await startWithBlockedOpening(gate);
+        await _get(Uri.parse('http://127.0.0.1:$port/api/c'));
+
+        final clearing = proxy.clearCache();
+        gate.complete();
+        await clearing;
+        await proxy.cacheReady;
+
+        expect((await proxy.getCacheStats()).totalEntries, equals(0));
+        expect(await servedFromCache(port, '/api/c'), isFalse);
+      });
+    });
+
+    /// 開いている間に呼んだ clearCacheForUrl() は、その URL だけを消すこと
+    test('does not write back a response after clearCacheForUrl()', () async {
+      await withRealHttpClient(() async {
+        final gate = Completer<void>();
+        final port = await startWithBlockedOpening(gate);
+        await _get(Uri.parse('http://127.0.0.1:$port/api/c'));
+        await _get(Uri.parse('http://127.0.0.1:$port/api/d'));
+
+        final clearing = proxy.clearCacheForUrl('${upstream!.origin}/api/c');
+        gate.complete();
+        await clearing;
+        await proxy.cacheReady;
+
+        expect((await proxy.getCacheStats()).totalEntries, equals(1));
+        expect(await servedFromCache(port, '/api/c'), isFalse);
+        expect(await servedFromCache(port, '/api/d'), isTrue);
+      });
+    });
+
+    /// 開いている間に停止した場合は、預けた応答を保存しないこと
+    test('drops the deferred responses when stopped', () async {
+      await withRealHttpClient(() async {
+        final gate = Completer<void>();
+        final port = await startWithBlockedOpening(gate);
+        await _get(Uri.parse('http://127.0.0.1:$port/api/c'));
+
+        final stopping = proxy.stop();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        gate.complete();
+        await stopping;
+        // 停止の後に、止めた処理が保存しに来ないこと
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+
+        await restartProxy();
+        final restartedPort = await startProxy();
+        expect((await proxy.getCacheStats()).totalEntries, equals(0));
+        expect(await servedFromCache(restartedPort, '/api/c'), isFalse);
+      });
+    });
+
+    /// 預けた本文の合計が上限を超える応答は、保存せずに知らせること
+    test('skips a response beyond the limit of deferred bodies', () async {
+      await withRealHttpClient(() async {
+        final gate = Completer<void>();
+        final port = await startWithBlockedOpening(gate);
+        final skipped = <ProxyEvent>[];
+        final subscription = proxy.events
+            .where((event) => event.type == ProxyEventType.cacheSkipped)
+            .listen(skipped.add);
+        const pad = 10 * 1024 * 1024;
+
+        // 同じ URL の応答は置き換えるため、合計に二重に数えないこと
+        await _get(Uri.parse('http://127.0.0.1:$port/api/big1?pad=$pad'));
+        await _get(Uri.parse('http://127.0.0.1:$port/api/big1?pad=$pad'));
+        expect(skipped, isEmpty);
+        // 10 MiB を 2 件で 16 MiB を超えるため、2 件目は保存しないこと
+        await _get(Uri.parse('http://127.0.0.1:$port/api/big2?pad=$pad'));
+        expect(skipped.single.data['reason'], equals('cacheOpening'));
+        expect(skipped.single.url, contains('api/big2'));
+
+        gate.complete();
+        await proxy.cacheReady;
+        expect((await proxy.getCacheStats()).totalEntries, equals(1));
         await subscription.cancel();
       });
     });

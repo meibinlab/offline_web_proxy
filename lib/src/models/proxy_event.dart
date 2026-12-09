@@ -58,11 +58,12 @@ enum ProxyEventType {
   /// `data['reason']` に理由が入ります。`forceCachePaths` の安全側の除外
   /// （`set-cookie`・`vary`・`authorization`）と、本文だけで
   /// `ProxyConfig.cacheMaxSize` を超えた場合（`cacheMaxSize`）と、起動の後に
-  /// 応答キャッシュを開いている間（`cacheOpening`）と、
+  /// 応答キャッシュを開いている間に、開き終わってから保存するよう預けた応答の
+  /// 合計が上限（16 MiB）を超えた場合（`cacheOpening`）と、
   /// `ProxyConfig.cacheUserScopedResponses` が `false` で利用者ごとの応答を
-  /// 保存しなかった場合（`userScoped`）と、取得している間にログインが
-  /// 始まったか持ち主が変わったため、利用者ごとの応答を保存しなかった場合
-  /// （`ownerChanged`）です。
+  /// 保存しなかった場合（`userScoped`）と、取得している間か保存を待っている
+  /// 間にログインが始まったか持ち主が変わったため、利用者ごとの応答を
+  /// 保存しなかった場合（`ownerChanged`）です。
   cacheSkipped,
 
   /// リクエストキューイング

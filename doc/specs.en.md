@@ -1260,7 +1260,7 @@ The cache key is the URL alone ("Cache Key"), so storing a response whose conten
 - **`cacheUserScopedResponses: true` (default) with `queueOwnerResolver`**: The owner current before the request was sent upstream (the same HMAC as in "Owner of Queued Requests" in [5]) is stored in the metadata as the owner tag (`ownerTag`). When there is no owner yet, the fixed value `none` for "no owner" is stored instead; it cannot equal an HMAC or an unresolved owner
   - **When it is served**: An entry with a tag is served only while the current owner equals the tag (compared for equality; while there is no owner yet, the current owner is compared as `none`). When it differs, or when the proxy was started without `queueOwnerResolver`, the lookup is a miss without reading the body, and `ProxyEventType.cacheMiss` is raised with `reason: ownerMismatch`. This holds for every cache read: offline, upstream unreachable and while the upstream is cut off
   - **An unresolved owner** (`ownerUnresolved`; "When the Owner Cannot Be Determined" in [5]) is treated as an owner of its own. What it stores carries its tag and is served until the owner changes (a sign-in, `restoreCookies()` or `clearCookies()` giving another value). Entries tagged with the previous owner are not served
-  - **When the owner changes during the fetch**: When a sign-in or `restoreCookies()` starts between sending the request upstream and storing the response, when one was in progress, or when the current owner changed, the cookies sent and the owner may belong to different users, so the response is not stored. `cacheSkipped` is raised with `reason: ownerChanged`. The WebView still receives the response
+  - **When the owner changes during the fetch**: When a sign-in or `restoreCookies()` starts between sending the request upstream and storing the response, when one was in progress, or when the current owner changed, the cookies sent and the owner may belong to different users, so the response is not stored. `cacheSkipped` is raised with `reason: ownerChanged`. The WebView still receives the response. A response that arrives while the response cache is opening and is held is checked the same way up to when it is stored after the cache is open ("When the Cache Is Opened")
   - **Before anyone has signed in**: There is no current owner, so the response is stored with the tag `none`. It is served only while there is no owner, and no longer once an owner is set by a sign-in or similar, or the owner becomes unresolved through `clearCookies()` or similar. This keeps the screens fetched before the first sign-in usable until someone signs in
 - **Without `queueOwnerResolver`**: As in 0.25.0, user-scoped responses are stored without a tag and served to anyone
 - **Entries without a tag**: Entries of responses that are not user-scoped, and entries stored by 0.25.0 and earlier, are served to anyone as before
@@ -1322,10 +1322,15 @@ The response cache is split across two Hive boxes (see "Data Stored on the Devic
 
 Even with bodies read one at a time, Hive reads and checks the whole file when it opens a box, so opening takes time in proportion to the size of the cache ("Encrypting the Response Cache" in [16]). The response cache is therefore not opened during storage initialization in `start()`; it is opened in the background after `start()`, which returns without waiting.
 
-- **An online GET while the cache is opening**: It is forwarded upstream and the response is not stored (`ProxyEventType.cacheSkipped`, `reason: cacheOpening`), so that storing never delays the response
-- **A request answered from the cache while it is opening** (offline, upstream unreachable, upstream timeout): It waits for the cache to open. The limit is `requestTimeout` when offline, and the time left until `requestTimeout` from when the request was received after a forward upstream (so the wait upstream and the wait for the cache together stay within `requestTimeout`). After that the cache is treated as empty
-- **Cache APIs** (`clearCache()`, `clearExpiredCache()`, `clearCacheForUrl()`, `getCacheList()`, `getCacheStats()`, `warmupCache()`): They wait for the cache to open before running
-- **Waiting for the cache**: `cacheReady` completes once the cache is open. Use it before showing a screen offline right after startup
+- **An online GET while the cache is opening**: It is forwarded upstream and the response is returned without waiting for the cache to open. Storing is not dropped: the response is held and stored in the background once the cache is open (from 0.26.2; up to 0.26.1 it was not stored). Whether to store it (the storage policy, `cacheMaxSize`, "User-Scoped Responses") is decided as usual when the response arrives
+  - **The same URL**: When another response to the same URL arrives while one is held, only the newer one is stored. When a response to the same URL that arrives after the cache is open is stored first, the older held one is not stored
+  - **Owner**: The owner of a user-scoped response is checked again before storing. When a sign-in or `restoreCookies()` starts, or the owner changes, after the response was held, it is not stored, and `ProxyEventType.cacheSkipped` (`reason: ownerChanged`) is raised
+  - **Memory limit**: The bodies held may total up to 16 MiB. A response beyond that is not stored, and `ProxyEventType.cacheSkipped` (`reason: cacheOpening`) is raised. An older response to the same URL that was held is not stored either, so that the older content is not kept in its place
+  - **Stopping and restarting**: When `stop()` starts, or the proxy is started again, before the held responses are stored, they are dropped without being stored (no event is raised). The same applies when the cache cannot be opened. `stop()` waits for storing under way to end before closing the boxes
+  - **Failure to store**: It is reported with `ProxyEventType.errorOccurred` (`phase: cacheResponse`)
+- **A request answered from the cache while it is opening** (offline, upstream unreachable, upstream timeout): It waits for the cache to open and for the held responses to be stored. The limit is `requestTimeout` when offline, and the time left until `requestTimeout` from when the request was received after a forward upstream (so the wait upstream and the wait for the cache together stay within `requestTimeout`). After that, the cache is searched as it stands if it is open, and treated as empty if it is not
+- **Cache APIs** (`clearCache()`, `clearExpiredCache()`, `clearCacheForUrl()`, `getCacheList()`, `getCacheStats()`, `warmupCache()`): They wait for the cache to open and for the held responses to be stored before running. So `clearCache()` and `clearCacheForUrl()` called while the cache is opening never have a held response written back after they delete
+- **Waiting for the cache**: `cacheReady` completes once the cache is open and the held responses are stored. Use it before showing a screen offline right after startup
 - **When the cache cannot be opened**: The proxy keeps running without the response cache and reports it with `ProxyEventType.errorOccurred` (`phase: cacheOpen`); `start()` does not fail, since the responses can be fetched again. Hive still reports the exception as an unhandled zone error after the proxy has caught it
 - **Stopping and failed starts**: `stop()` waits for the opening to finish before closing the boxes, and interrupts the migration (below) if it is under way. Hive's opening of a box itself cannot be interrupted, so a `stop()` right after startup may wait until it ends (a few seconds for 200 MB). A failed start likewise interrupts and waits, then closes only the boxes this opening opened. It stays in the starting state while waiting, so another `start()` is refused
 - **Several instances**: The response cache boxes are shared by the instances, so they are opened by one instance at a time
@@ -1956,7 +1961,7 @@ Stops the proxy server.
   - `ProxyStopException`: When server stop fails, including when the exclusion with rebind recovery (such as `ensureRunning()`) cannot be acquired within the time limit (30 seconds; `cause` is the `TimeoutException`, and the server is not stopped)
 - **Queue draining**: A drain in progress exits instead of moving on to the next item. A deferred migration that has not started copying is cancelled; one that is copying is awaited
 - **Item being saved**: The save of a queued item whose send has finished is awaited before the boxes are closed. An item that tries to start saving after closing has begun stays queued and is resent at the next startup
-- **Response cache**: If it is still opening, the migration is interrupted and the opening is awaited before the cache is closed. The rest is moved at the next start
+- **Response cache**: If it is still opening, the migration is interrupted and the opening is awaited before the cache is closed. The rest is moved at the next start. Responses held while the cache was opening are dropped without being stored; storing under way is awaited before the cache is closed
 
 ```dart
 await proxy.stop();
@@ -1964,10 +1969,10 @@ await proxy.stop();
 
 #### `Future<void> get cacheReady`
 
-Returns a `Future` that completes once the response cache is open ("When the Cache Is Opened" in [8]).
+Returns a `Future` that completes once the response cache is open and the responses held while it was opening are stored ("When the Cache Is Opened" in [8]).
 
-- **Return Value**: A `Future` that completes once the cache is open. It completes at once when the proxy is not running, and also completes without throwing when the cache cannot be opened (reported with `ProxyEventType.errorOccurred`, `phase: cacheOpen`)
-- **Note**: Until the cache is open, responses to online GETs are not stored, and requests answered from the cache wait for up to `requestTimeout`. Read it after `start()` has completed (read earlier, it may complete at once)
+- **Return Value**: A `Future` that completes once the cache is open and the held responses are stored. It completes at once when the proxy is not running, and also completes without throwing when the cache cannot be opened (reported with `ProxyEventType.errorOccurred`, `phase: cacheOpen`)
+- **Note**: Until the cache is open, responses to online GETs are returned without waiting and stored in the background once it is open (up to 16 MiB of bodies are held), and requests answered from the cache wait for up to `requestTimeout`. Read it after `start()` has completed (read earlier, it may complete at once)
 
 ```dart
 await proxy.start(config: config);
@@ -3059,7 +3064,7 @@ enum ProxyEventType {
 
 The `data` of `cacheSkipped` carries why the response was not stored.
 
-- `reason`: One of `set-cookie`, `vary` or `authorization` (the safety exclusions of `forceCachePaths`); `cacheMaxSize` when the body alone exceeds `cacheMaxSize`; `cacheOpening` while the response cache is being opened after startup ("When the Cache Is Opened" in [8]); `userScoped` when `cacheUserScopedResponses: false` kept a user-scoped response out; `ownerChanged` when a sign-in started or the owner changed during the fetch ("User-Scoped Responses" in [8])
+- `reason`: One of `set-cookie`, `vary` or `authorization` (the safety exclusions of `forceCachePaths`); `cacheMaxSize` when the body alone exceeds `cacheMaxSize`; `cacheOpening` when, while the response cache is being opened after startup, the bodies held to be stored once it is open would exceed the limit (16 MiB) ("When the Cache Is Opened" in [8]); `userScoped` when `cacheUserScopedResponses: false` kept a user-scoped response out; `ownerChanged` when a sign-in started or the owner changed during the fetch or while waiting for the cache to open ("User-Scoped Responses" in [8])
 
 `cacheMiss` is raised only when a response stored per user is not served because its owner differs from the current owner (including an entry with an owner read while there is no owner yet, and an entry tagged `none` read after an owner is set). Its `data` carries `reason: ownerMismatch`. A plain miss, with nothing stored, raises nothing ("User-Scoped Responses" in [8]).
 
