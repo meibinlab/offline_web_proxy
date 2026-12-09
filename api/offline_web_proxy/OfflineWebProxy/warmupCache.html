@@ -125,7 +125,8 @@
     );
   }
 
-  &#47;&#47; 開いている間は保存しないため、開き終わってから取得を始める
+  &#47;&#47; 取得した応答を保存し終えてから返すため、開き終わってから取得を始める
+  &#47;&#47; （開いている間の応答は預けるだけで、完了の時点で保存されていない）
   await _waitForCacheStore();
   final startTime = DateTime.now();
   final entries = &lt;WarmupEntry&gt;[];

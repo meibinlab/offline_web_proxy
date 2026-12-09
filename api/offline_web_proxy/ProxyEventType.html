@@ -209,11 +209,12 @@
 <p><code>data['reason']</code> に理由が入ります。<code>forceCachePaths</code> の安全側の除外
 （<code>set-cookie</code>・<code>vary</code>・<code>authorization</code>）と、本文だけで
 <code>ProxyConfig.cacheMaxSize</code> を超えた場合（<code>cacheMaxSize</code>）と、起動の後に
-応答キャッシュを開いている間（<code>cacheOpening</code>）と、
+応答キャッシュを開いている間に、開き終わってから保存するよう預けた応答の
+合計が上限（16 MiB）を超えた場合（<code>cacheOpening</code>）と、
 <code>ProxyConfig.cacheUserScopedResponses</code> が <code>false</code> で利用者ごとの応答を
-保存しなかった場合（<code>userScoped</code>）と、取得している間にログインが
-始まったか持ち主が変わったため、利用者ごとの応答を保存しなかった場合
-（<code>ownerChanged</code>）です。</p>
+保存しなかった場合（<code>userScoped</code>）と、取得している間か保存を待っている
+間にログインが始まったか持ち主が変わったため、利用者ごとの応答を
+保存しなかった場合（<code>ownerChanged</code>）です。</p>
   
 
 </dd>

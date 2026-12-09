@@ -74,11 +74,12 @@
 
     
 <section class="desc markdown">
-  <p>応答キャッシュを開き終わると完了する <code>Future</code> です。</p>
+  <p>応答キャッシュを開き終わり、開いている間に届いた応答を保存し終わると
+完了する <code>Future</code> です。</p>
 <p><code>start()</code> は応答キャッシュを開き終わるのを待たずに返ります。開き終わる
-までは、オンラインの GET の応答を保存せず
-（<a href="../../offline_web_proxy/ProxyEventType.html">ProxyEventType.cacheSkipped</a>、<code>reason: cacheOpening</code>）、キャッシュから
-返す要求は <a href="../../offline_web_proxy/ProxyConfig/requestTimeout.html">ProxyConfig.requestTimeout</a> を上限に開き終わるのを待ちます。
+までは、オンラインの GET の応答をすぐに返し、保存は開き終わってから
+裏で行います。キャッシュから返す要求は <a href="../../offline_web_proxy/ProxyConfig/requestTimeout.html">ProxyConfig.requestTimeout</a> を
+上限に開き終わるのを待ちます。
 起動直後にオフラインで画面を表示する前に、待っておきたい場合に使います。</p>
 <p>起動していない場合はすぐに完了します。<code>start()</code> の完了を待ってから
 参照してください（完了前に参照すると、すぐに完了することがあります）。
@@ -89,12 +90,7 @@
     
 <section class="summary source-code" id="source">
   <h2><span>Implementation</span></h2>
-  <pre class="language-dart"><code class="language-dart">Future&lt;void&gt; get cacheReady {
-  final opening = _cacheOpening;
-  return opening == null || _cacheOpeningDone
-      ? Future&lt;void&gt;.value()
-      : opening;
-}</code></pre>
+  <pre class="language-dart"><code class="language-dart">Future&lt;void&gt; get cacheReady =&gt; _waitForCacheOpeningAndPendingWrites();</code></pre>
 </section>
 
   </section>
