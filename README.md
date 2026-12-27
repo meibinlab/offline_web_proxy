@@ -1171,6 +1171,8 @@ flutter test integration_test/offline_web_proxy_offline_page_recovery_e2e_test.d
 
 Find the device ID with `flutter devices`.
 
+The Android build of the example is verified with Flutter 3.50.4. It does not build with older Flutter versions (such as 3.41 and earlier). This is separate from the requirement of the package itself (Flutter 3.22.0 or later).
+
 `offline_web_proxy_storage_e2e_test.dart` deletes the cookie, queue, quarantine, and dropped-request boxes (including the legacy plain boxes) and the encryption key of the example app before each test. The first test waits for the migration delay of the legacy plain queue (30 seconds), so it takes more than 30 seconds.
 
 The other e2e tests put the secret cookie with `WebViewCookieManager` before loading (`integration_test/support/access_token.dart`), since `requireAccessToken` is enabled by default.

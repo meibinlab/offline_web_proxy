@@ -1170,6 +1170,8 @@ flutter test integration_test/offline_web_proxy_offline_page_recovery_e2e_test.d
 
 デバイス ID は `flutter devices` で確認できます。
 
+example の Android ビルドは Flutter 3.50.4 で確認しています。古い Flutter（3.41 以前など）ではビルドできません。パッケージ本体の要件（Flutter 3.22.0 以降）とは別です。
+
 `offline_web_proxy_storage_e2e_test.dart` は、テストごとに example アプリの Cookie・キュー・隔離・ドロップ履歴の Box（暗号化前の Box を含む）と暗号化鍵を削除してから始めます。1 件目は旧平文キューの移行の待ち時間（30 秒）を待つため、30 秒以上かかります。
 
 他の e2e は、`requireAccessToken` が既定で有効なため、読み込む前に `WebViewCookieManager` で秘密値の Cookie を置きます（`integration_test/support/access_token.dart`）。

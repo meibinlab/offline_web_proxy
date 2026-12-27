@@ -1,3 +1,9 @@
+## Unreleased
+
+### その他
+
+- example の Android ビルドを、現行の Flutter（3.50 系）のテンプレートと同じ版へ上げました（Gradle 9.5.0、Android Gradle Plugin 9.3.1、Kotlin 2.4.20、Java 17）。Windows で pub のキャッシュとプロジェクトのドライブが違うとビルドに失敗するため、example では Kotlin の増分コンパイルを切りました。古い Flutter（3.41 以前など）では example を Android 向けにビルドできなくなりますが、パッケージ本体の要件は変わりません
+
 ## 0.26.2
 
 ### 修正
