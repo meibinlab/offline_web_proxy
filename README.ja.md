@@ -1158,6 +1158,7 @@ node tool/offline_recovery_harness/run.mjs build/offline_recovery_harness
 - 環境変数 `CHROME_PATH` を指定すると、そのブラウザを使います。指定が無ければ標準のインストール先から探します。
 - `run.mjs` に渡すディレクトリの後ろにシナリオ名を並べると、そのシナリオだけを実行します。シナリオ名は `run.mjs` の `buildScenarios` に並んでいます（例: `node tool/offline_recovery_harness/run.mjs build/offline_recovery_harness queue_wait_timeout`）。
 - すべてのシナリオの実行には、Windows での実測で約 3 分半かかりました。
+- Windows の Chrome は、新しいプロファイルで起動すると、空のパスワードで Windows へのログオンを試します。シナリオごとに失敗の回数が増えてアカウントがロックされるのを防ぐため、`run.mjs` は Windows では、使い捨てのプロファイルに確認済みの記録（`Local State`）を書いてから起動します。Chrome 159 で、ログオン失敗の回数が増えないことを確かめました。Edge と Chromium では未確認です。
 
 ### example の e2e
 

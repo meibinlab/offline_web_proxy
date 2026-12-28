@@ -52,6 +52,9 @@ const STARTUP_TIMEOUT_MS = 30000;
 /** ブラウザの終了を待つ上限（ミリ秒）。 */
 const SHUTDOWN_TIMEOUT_MS = 5000;
 
+/** Windows の FILETIME の起点（1601-01-01）から UNIX 時刻の起点までのミリ秒。 */
+const WINDOWS_EPOCH_OFFSET_MS = 11644473600000n;
+
 /** 使い方の誤りや、ページ・ブラウザが見つからない場合の終了コード。 */
 const EXIT_CODE_SETUP_ERROR = 2;
 
@@ -740,6 +743,33 @@ function findBrowser() {
 }
 
 /**
+ * シナリオで使う、使い捨てのプロファイルのディレクトリを作る。
+ *
+ * Windows の Chrome は、新しいプロファイルで起動すると、OS のパスワードが空かを
+ * 調べるために空のパスワードでログオンを試す。シナリオごとに失敗の回数が増えて
+ * 利用者のアカウントがロックされるのを防ぐため、調べ終えた記録を書いておく。
+ *
+ * @return {string} 作ったディレクトリのパス。
+ */
+function createUserDataDirectory() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'owp-harness-'));
+  if (process.platform === 'win32') {
+    // 日時は 1601-01-01 からのマイクロ秒で、Chrome は文字列で読む
+    const checkedAt = (BigInt(Date.now()) + WINDOWS_EPOCH_OFFSET_MS) * 1000n;
+    fs.writeFileSync(
+      path.join(directory, 'Local State'),
+      JSON.stringify({
+        password_manager: {
+          os_password_blank: false,
+          os_password_last_changed: checkedAt.toString(),
+        },
+      }),
+    );
+  }
+  return directory;
+}
+
+/**
  * ブラウザの起動引数を作る。
  *
  * @param {string} userDataDirectory シナリオごとに作るプロファイルのディレクトリ。
@@ -908,9 +938,7 @@ async function runScenario(scenario, browserPath) {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
 
-  const userDataDirectory = fs.mkdtempSync(
-    path.join(os.tmpdir(), 'owp-harness-'),
-  );
+  const userDataDirectory = createUserDataDirectory();
   const browser = spawn(
     browserPath,
     buildBrowserArguments(

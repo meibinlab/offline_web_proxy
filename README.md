@@ -1159,6 +1159,7 @@ node tool/offline_recovery_harness/run.mjs build/offline_recovery_harness
 - If the `CHROME_PATH` environment variable is set, that executable is used; otherwise the browser is looked up in its standard install locations.
 - Add scenario names after the directory passed to `run.mjs` to run only those scenarios. The names are listed in `buildScenarios` in `run.mjs` (for example, `node tool/offline_recovery_harness/run.mjs build/offline_recovery_harness queue_wait_timeout`).
 - Running all scenarios took about three and a half minutes on Windows.
+- On Windows, Chrome tries to log on to Windows with an empty password when it starts with a new profile. To keep these failed attempts from adding up across scenarios and locking your account, on Windows `run.mjs` writes a record that the check is already done (`Local State`) to the throwaway profile before starting the browser. With Chrome 159, we verified that the failed logon count does not increase. Edge and Chromium have not been verified.
 
 ### Example e2e tests
 

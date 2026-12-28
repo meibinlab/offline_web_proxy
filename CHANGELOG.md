@@ -3,6 +3,7 @@
 ### その他
 
 - example の Android ビルドを、現行の Flutter（3.50 系）のテンプレートと同じ版へ上げました（Gradle 9.5.0、Android Gradle Plugin 9.3.1、Kotlin 2.4.20、Java 17）。Windows で pub のキャッシュとプロジェクトのドライブが違うとビルドに失敗するため、example では Kotlin の増分コンパイルを切りました。古い Flutter（3.41 以前など）では example を Android 向けにビルドできなくなりますが、パッケージ本体の要件は変わりません
+- 自動復帰のスクリプトの回帰テスト（`tool/offline_recovery_harness/run.mjs`）を Windows で実行したときに、利用者のアカウントがロックされるおそれをなくしました。Chrome は新しいプロファイルで起動すると、空のパスワードで Windows へのログオンを試すため、確認済みの記録を使い捨てのプロファイルに書いてから起動します（Chrome 159 で確認。Edge と Chromium は未確認）
 
 ## 0.26.2
 
