@@ -1396,6 +1396,7 @@ node tool/offline_recovery_harness/run.mjs build/offline_recovery_harness
 <li>If the <code>CHROME_PATH</code> environment variable is set, that executable is used; otherwise the browser is looked up in its standard install locations.</li>
 <li>Add scenario names after the directory passed to <code>run.mjs</code> to run only those scenarios. The names are listed in <code>buildScenarios</code> in <code>run.mjs</code> (for example, <code>node tool/offline_recovery_harness/run.mjs build/offline_recovery_harness queue_wait_timeout</code>).</li>
 <li>Running all scenarios took about three and a half minutes on Windows.</li>
+<li>On Windows, Chrome tries to log on to Windows with an empty password when it starts with a new profile. To keep these failed attempts from adding up across scenarios and locking your account, on Windows <code>run.mjs</code> writes a record that the check is already done (<code>Local State</code>) to the throwaway profile before starting the browser. With Chrome 159, we verified that the failed logon count does not increase. Edge and Chromium have not been verified.</li>
 </ul>
 <h3 id="example-e2e-tests">Example e2e tests</h3>
 <p>CI does not run the e2e tests under <code>example/integration_test/</code>. Run them on an Android device or emulator by passing a test file (this procedure was verified on an emulator).</p>
